@@ -5,35 +5,51 @@
 namespace explorer
 {
 
-  PCIGeneral::PCIGeneral(const ros::NodeHandle &nh,
-                           const ros::NodeHandle &nh_private)
-      : PCIManager(nh, nh_private)
+  PCIGeneral::PCIGeneral(rclcpp::Node *node)
+      : PCIManager(node)
   {
-    trajectory_pub_ = nh_.advertise<trajectory_msgs::MultiDOFJointTrajectory>(
-        mav_msgs::default_topics::COMMAND_TRAJECTORY, 10); //"command/trajectory"
+    rclcpp::SubscriptionOptions sub_options;
+    sub_options.callback_group = main_cb_group_;
 
-    path_pub_ = nh_.advertise<nav_msgs::Path>("/gbplanner_path", 10);
-    is_homing_pub_ = nh_.advertise<std_msgs::Bool>("/gbplanner_is_homing", 10);
+    trajectory_pub_ = node_->create_publisher<trajectory_msgs::msg::MultiDOFJointTrajectory>(
+        mav_msgs::default_topics::COMMAND_TRAJECTORY, rclcpp::QoS(10)); //"command/trajectory"
 
-    status_sub_ = nh_.subscribe("/matrice/status", 10, &PCIGeneral::statusCallback, this);
-    robot_status_pub_ = nh_.advertise<planner_msgs::RobotStatus>("/robot_status", 10);
-    carrot_pose_pub_ = nh_.advertise<geometry_msgs::PoseStamped>("pci_carrot", 10);
-    carrot_point_pub_ = nh_.advertise<geometry_msgs::PointStamped>("pci_carrot_point", 10);
-    act_cam_angle_pub_ = nh_.advertise<std_msgs::Float64>("act_cam_cmd", 10);
+    path_pub_ = node_->create_publisher<nav_msgs::msg::Path>("/gbplanner_path", rclcpp::QoS(10));
+    is_homing_pub_ = node_->create_publisher<std_msgs::msg::Bool>("/gbplanner_is_homing", rclcpp::QoS(10));
 
-    trajectory_sub_ = nh_.subscribe("/pci_general/path_following", 10, &PCIGeneral::pathFollowingCallback, this);
-    cam_pitch_sub_ = nh_.subscribe("cam_pitch", 10, &PCIGeneral::camPitchCallback, this);
+    status_sub_ = node_->create_subscription<mav_msgs::msg::Status>(
+        "/matrice/status", rclcpp::QoS(10),
+        std::bind(&PCIGeneral::statusCallback, this, std::placeholders::_1),
+        sub_options);
+    robot_status_pub_ = node_->create_publisher<planner_msgs::msg::RobotStatus>("/robot_status", rclcpp::QoS(10));
+    carrot_pose_pub_ = node_->create_publisher<geometry_msgs::msg::PoseStamped>("pci_carrot", rclcpp::QoS(10));
+    carrot_point_pub_ = node_->create_publisher<geometry_msgs::msg::PointStamped>("pci_carrot_point", rclcpp::QoS(10));
+    act_cam_angle_pub_ = node_->create_publisher<std_msgs::msg::Float64>("act_cam_cmd", rclcpp::QoS(10));
 
-    execution_timer_ = nh_.createTimer(
-        ros::Duration(0.05), &PCIGeneral::executionTimerCallback, this);
+    trajectory_sub_ = node_->create_subscription<std_msgs::msg::String>(
+        "/pci_general/path_following", rclcpp::QoS(10),
+        std::bind(&PCIGeneral::pathFollowingCallback, this, std::placeholders::_1),
+        sub_options);
+    cam_pitch_sub_ = node_->create_subscription<sensor_msgs::msg::JointState>(
+        "cam_pitch", rclcpp::QoS(10),
+        std::bind(&PCIGeneral::camPitchCallback, this, std::placeholders::_1),
+        sub_options);
+
+    unpause_physics_client_ = node_->create_client<std_srvs::srv::Empty>(
+        "/gazebo/unpause_physics", rclcpp::ServicesQoS(), client_cb_group_);
+
+    // ros::Timer follows simulated time, so this has to be a ROS-time timer
+    // rather than a wall timer.
+    execution_timer_ = node_->create_timer(
+        std::chrono::milliseconds(50),
+        std::bind(&PCIGeneral::executionTimerCallback, this), main_cb_group_);
 
     current_path_type_ = ExecutionPathType::kLocalPath;
   }
 
-  void PCIGeneral::statusCallback(const mav_msgs::Status &status)
+  void PCIGeneral::statusCallback(const mav_msgs::msg::Status &status)
   {
-    planner_msgs::RobotStatus msg;
-    msg.header.seq = status.header.seq;
+    planner_msgs::msg::RobotStatus msg;
     msg.header.stamp = status.header.stamp;
     msg.header.frame_id = status.header.frame_id;
 
@@ -43,7 +59,7 @@ namespace explorer
     const float kBCoeff = -66.0;
     float battery_percent = status.battery_voltage;
     msg.time_remaining = battery_percent * kACoeff + kBCoeff;
-    robot_status_pub_.publish(msg);
+    robot_status_pub_->publish(msg);
   }
 
   bool PCIGeneral::initialize()
@@ -54,26 +70,26 @@ namespace explorer
     if (run_mode_ == RunModeType::kSim)
     {
       // Interface with RotorS.
-      std_srvs::Empty srv;
-      bool unpaused = ros::service::call("/gazebo/unpause_physics", srv);
+      auto srv = std::make_shared<std_srvs::srv::Empty::Request>();
+      bool unpaused = (callService(unpause_physics_client_, srv) != nullptr);
 
       // Trying to unpause Gazebo for 10 seconds.
       unsigned int i = 0;
       while (i <= 10 && !unpaused)
       {
-        ROS_INFO("Wait for 1 second before trying to unpause Gazebo again.");
+        RCLCPP_INFO(node_->get_logger(), "Wait for 1 second before trying to unpause Gazebo again.");
         std::this_thread::sleep_for(std::chrono::seconds(1));
-        unpaused = ros::service::call("/gazebo/unpause_physics", srv);
+        unpaused = (callService(unpause_physics_client_, srv) != nullptr);
         ++i;
       }
       if (!unpaused)
       {
-        ROS_FATAL("Could not wake up Gazebo.");
+        RCLCPP_FATAL(node_->get_logger(), "Could not wake up Gazebo.");
         return -1;
       }
       else
       {
-        ROS_INFO("Unpaused the Gazebo simulation.");
+        RCLCPP_INFO(node_->get_logger(), "Unpaused the Gazebo simulation.");
       }
 
       if (init_motion_enable_)
@@ -83,11 +99,11 @@ namespace explorer
     }
     else if (run_mode_ == RunModeType::kReal)
     {
-      ROS_INFO("PCIGeneral::initialize: RunModeType::kReal.");
+      RCLCPP_INFO(node_->get_logger(), "PCIGeneral::initialize: RunModeType::kReal.");
     }
     else
     {
-      ROS_ERROR("PCIGeneral::initialize --> Not supported.");
+      RCLCPP_ERROR(node_->get_logger(), "PCIGeneral::initialize --> Not supported.");
     }
     return true;
   }
@@ -95,14 +111,14 @@ namespace explorer
   bool PCIGeneral::initMotion()
   {
     n_seq_ = 0;
-    ros::Duration(1.0).sleep();
-    ROS_INFO("Performing initialization motion");
-    ROS_INFO("Current pose: %f, %f, %f", current_pose_.position.x,
+    node_->get_clock()->sleep_for(rclcpp::Duration::from_seconds(1.0));
+    RCLCPP_INFO(node_->get_logger(), "Performing initialization motion");
+    RCLCPP_INFO(node_->get_logger(), "Current pose: %f, %f, %f", current_pose_.position.x,
              current_pose_.position.y, current_pose_.position.z);
 
-    std::vector<geometry_msgs::Pose> init_path;
+    std::vector<geometry_msgs::msg::Pose> init_path;
     {
-      geometry_msgs::Pose pose;
+      geometry_msgs::msg::Pose pose;
       pose.position.x = current_pose_.position.x;
       pose.position.y = current_pose_.position.y;
       pose.position.z = current_pose_.position.z;
@@ -113,7 +129,7 @@ namespace explorer
       init_path.push_back(pose);
     }
     {
-      geometry_msgs::Pose pose;
+      geometry_msgs::msg::Pose pose;
       pose.position.x = current_pose_.position.x;
       pose.position.y = current_pose_.position.y;
       pose.position.z = current_pose_.position.z + init_z_takeoff_;
@@ -124,7 +140,7 @@ namespace explorer
       init_path.push_back(pose);
     }
     {
-      geometry_msgs::Pose pose;
+      geometry_msgs::msg::Pose pose;
       pose.position.x = current_pose_.position.x;
       pose.position.y = current_pose_.position.y;
       pose.position.z = current_pose_.position.z + init_z_takeoff_ - init_z_drop_;
@@ -135,7 +151,7 @@ namespace explorer
       init_path.push_back(pose);
     }
     {
-      geometry_msgs::Pose pose;
+      geometry_msgs::msg::Pose pose;
       pose.position.x = current_pose_.position.x + init_x_forward_;
       pose.position.y = current_pose_.position.y;
       pose.position.z = current_pose_.position.z + init_z_takeoff_ - init_z_drop_;
@@ -146,14 +162,13 @@ namespace explorer
       init_path.push_back(pose);
     }
 
-    std::vector<geometry_msgs::Pose> path_new;
+    std::vector<geometry_msgs::msg::Pose> path_new;
     interpolatePath(init_path, path_new, v_init_max_, yaw_rate_max_);
 
     executing_path_ = path_new;
 
     n_seq_++;
-    samples_array_.header.seq = n_seq_;
-    samples_array_.header.stamp = ros::Time::now();
+    samples_array_.header.stamp = node_->now();
     samples_array_.header.frame_id = world_frame_id_;
     samples_array_.points.clear();
     output_path_.header = samples_array_.header;
@@ -163,7 +178,7 @@ namespace explorer
     double sum_time_from_start = 0.0;
     for (int i = 0; i < path_new.size(); i++)
     {
-      double yaw = tf::getYaw(path_new[i].orientation);
+      double yaw = tf2::getYaw(path_new[i].orientation);
       Eigen::Vector3d p(path_new[i].position.x,
                         path_new[i].position.y,
                         path_new[i].position.z);
@@ -179,7 +194,7 @@ namespace explorer
                            path_new[i - 1].position.y,
                            path_new[i - 1].position.z);
         double seg_len = (p - p0).norm();
-        double yaw0 = tf::getYaw(path_new[i - 1].orientation);
+        double yaw0 = tf2::getYaw(path_new[i - 1].orientation);
         double dyaw = yaw - yaw0;
         if (dyaw > M_PI)
           dyaw -= 2 * M_PI;
@@ -190,27 +205,27 @@ namespace explorer
             std::max(seg_len / v_init_max_, std::abs(dyaw) / yaw_rate_max_) + kEpsilon; // to avoid the Nan issue for MPC.
       }
       trajectory_point_msg_.time_from_start =
-          ros::Duration(sum_time_from_start);
+          rclcpp::Duration::from_seconds(sum_time_from_start);
       samples_array_.points.push_back(trajectory_point_msg_);
 
-      geometry_msgs::PoseStamped tmp;
+      geometry_msgs::msg::PoseStamped tmp;
       tmp.header = samples_array_.header;
       tmp.pose = path_new[i];
       output_path_.poses.push_back(tmp);
     }
-    trajectory_vis_pub_.publish(generateTrajectoryMarkerArray(samples_array_));
-    trajectory_pub_.publish(samples_array_);
-    path_pub_.publish(output_path_);
+    trajectory_vis_pub_->publish(*generateTrajectoryMarkerArray(samples_array_));
+    trajectory_pub_->publish(samples_array_);
+    path_pub_->publish(output_path_);
     path_waypoint_ind_ = 0;
 
     pci_status_ = PCIStatus::kRunning;
     double wait_time = sum_time_from_start;
 
-    ROS_INFO(". . . waiting initMotion()");
-    ros::Duration(5.0).sleep();
+    RCLCPP_INFO(node_->get_logger(), ". . . waiting initMotion()");
+    node_->get_clock()->sleep_for(rclcpp::Duration::from_seconds(5.0));
 
     pci_status_ = PCIStatus::kReady;
-    ROS_INFO("initMotion() - Done");
+    RCLCPP_INFO(node_->get_logger(), "initMotion() - Done");
     return true;
   }
 
@@ -243,13 +258,13 @@ namespace explorer
     return splits;
   }
 
-  void PCIGeneral::pathFollowingCallback(const std_msgs::String::ConstPtr &msg)
+  void PCIGeneral::pathFollowingCallback(const std_msgs::msg::String::ConstSharedPtr msg)
   {
     // std::cout << "Path following cb" << std::endl;
     std::string filename = msg->data;
     std::ifstream infile(filename.c_str(), std::ifstream::in);
 
-    ROS_WARN_COND(global_verbosity >= Verbosity::INFO, "Loading waypoints from the file: %s", filename.c_str());
+    RCLCPP_WARN_EXPRESSION(node_->get_logger(), global_verbosity >= Verbosity::INFO, "Loading waypoints from the file: %s", filename.c_str());
     std::ifstream ifs(filename.c_str(), std::ifstream::in);
 
     const int kNumberElements = 7; // x,y,z,qx,qy,qz,qw
@@ -273,7 +288,7 @@ namespace explorer
       if (new_str.size() != kNumberElements)
       {
         // something wrong
-        ROS_ERROR("Line %d has %d fields (must be %d fields x-y-z-qx-qy-qz-qw)", count, (int)new_str.size(), kNumberElements);
+        RCLCPP_ERROR(node_->get_logger(), "Line %d has %d fields (must be %d fields x-y-z-qx-qy-qz-qw)", count, (int)new_str.size(), kNumberElements);
         valid = false;
         break;
       }
@@ -291,11 +306,11 @@ namespace explorer
     if (!valid)
       return;
 
-    ROS_WARN_COND(global_verbosity >= Verbosity::INFO, "Generating %d waypoints.", (int)waypoints.size());
-    std::vector<geometry_msgs::Pose> path_new, mod_path;
+    RCLCPP_WARN_EXPRESSION(node_->get_logger(), global_verbosity >= Verbosity::INFO, "Generating %d waypoints.", (int)waypoints.size());
+    std::vector<geometry_msgs::msg::Pose> path_new, mod_path;
     for (auto &wp : waypoints)
     {
-      geometry_msgs::Pose pose;
+      geometry_msgs::msg::Pose pose;
       pose.position.x = current_pose_.position.x + wp[0];
       pose.position.y = current_pose_.position.y + wp[1];
       pose.position.z = current_pose_.position.z + wp[2];
@@ -311,23 +326,22 @@ namespace explorer
 
     executePath(path_new, mod_path, ExecutionPathType::kLocalPath);
 
-    ROS_INFO("Finished the trajectory.");
+    RCLCPP_INFO(node_->get_logger(), "Finished the trajectory.");
     return;
   }
 
-  visualization_msgs::MarkerArray::Ptr PCIGeneral::generateTrajectoryMarkerArray(const trajectory_msgs::MultiDOFJointTrajectory &traj) const
+  visualization_msgs::msg::MarkerArray::SharedPtr PCIGeneral::generateTrajectoryMarkerArray(const trajectory_msgs::msg::MultiDOFJointTrajectory &traj) const
   {
-    auto m_arr = boost::make_shared<visualization_msgs::MarkerArray>();
+    auto m_arr = std::make_shared<visualization_msgs::msg::MarkerArray>();
 
-    visualization_msgs::Marker me;
+    visualization_msgs::msg::Marker me;
     me.points.resize(2);
     me.header.stamp = traj.header.stamp;
-    me.header.seq = traj.header.seq;
     me.header.frame_id = traj.header.frame_id;
     me.id = 0;
     me.ns = "command_trajectory_edges";
-    me.type = visualization_msgs::Marker::ARROW;
-    me.action = visualization_msgs::Marker::ADD;
+    me.type = visualization_msgs::msg::Marker::ARROW;
+    me.action = visualization_msgs::msg::Marker::ADD;
     me.pose.position.x = 0;
     me.pose.position.y = 0;
     me.pose.position.z = 0;
@@ -343,17 +357,16 @@ namespace explorer
     me.color.g = 0.75;
     me.color.b = 0.0;
     me.color.a = 1.0;
-    me.lifetime = ros::Duration(0.0);
+    me.lifetime = rclcpp::Duration::from_seconds(0.0);
     me.frame_locked = false;
 
-    visualization_msgs::Marker mo;
+    visualization_msgs::msg::Marker mo;
     mo.header.stamp = traj.header.stamp;
-    mo.header.seq = traj.header.seq;
     mo.header.frame_id = traj.header.frame_id;
     mo.id = 0;
     mo.ns = "command_trajectory_orientations";
-    mo.type = visualization_msgs::Marker::ARROW;
-    mo.action = visualization_msgs::Marker::ADD;
+    mo.type = visualization_msgs::msg::Marker::ARROW;
+    mo.action = visualization_msgs::msg::Marker::ADD;
     mo.scale.x = 0.75;
     mo.scale.y = 0.175;
     mo.scale.z = 0.175;
@@ -362,7 +375,7 @@ namespace explorer
     mo.color.g = 0.75;
     mo.color.b = 0.0;
     mo.color.a = 1.0;
-    mo.lifetime = ros::Duration(0.0);
+    mo.lifetime = rclcpp::Duration::from_seconds(0.0);
     mo.frame_locked = false;
 
     for (size_t i = 0; i < traj.points.size() - 1; ++i)
@@ -405,30 +418,31 @@ namespace explorer
     return m_arr;
   }
 
-  bool PCIGeneral::goToWaypoint(geometry_msgs::Pose &pose)
+  bool PCIGeneral::goToWaypoint(geometry_msgs::msg::Pose &pose)
   {
-    ROS_WARN_COND(global_verbosity >= Verbosity::INFO, "Going to waypoint.");
+    RCLCPP_WARN_EXPRESSION(node_->get_logger(), global_verbosity >= Verbosity::INFO, "Going to waypoint.");
     // From current pose to the target pose.
-    std::vector<geometry_msgs::Pose> path{current_pose_, pose};
-    std::vector<geometry_msgs::Pose> path_to_exe;
+    std::vector<geometry_msgs::msg::Pose> path{current_pose_, pose};
+    std::vector<geometry_msgs::msg::Pose> path_to_exe;
     executePath(path, path_to_exe, ExecutionPathType::kManualPath);
     return true;
   }
 
   bool PCIGeneral::executePath(
-      const std::vector<geometry_msgs::Pose> &path,
-      std::vector<geometry_msgs::Pose> &modified_path,
+      const std::vector<geometry_msgs::msg::Pose> &path,
+      std::vector<geometry_msgs::msg::Pose> &modified_path,
       ExecutionPathType path_type)
   {
     if(mission_start_time_ < 0)
     {
-      mission_start_time_ = ros::Time::now().toSec();
+      mission_start_time_ = node_->now().seconds();
     }
     if (path.size() <= 1)
       return false; // require at least 2 nodes
 
-    ros::Duration(0.01).sleep(); // sleep to unblock the thread to get latest odometry.
-    ros::spinOnce();
+    // ROS 1 pumped the queue here with a nested spinOnce() to pick up the
+    // latest odometry; the executor owns the pumping now, so the odometry is
+    // whatever the last callback of this group delivered.
 
     // Setting velocity
     double v_max = v_max_;
@@ -437,15 +451,14 @@ namespace explorer
       is_homing_ = true;
       if (!save_map_service_.empty())
       {
-        ros::ServiceClient client = nh_.serviceClient<std_srvs::Trigger>(save_map_service_);
-        std_srvs::Trigger trig;
-        if (client.call(trig))
+        auto trig = std::make_shared<std_srvs::srv::Trigger::Request>();
+        if (callService(save_map_client_, trig))
         {
-          ROS_WARN_COND(global_verbosity >= Verbosity::INFO, "TRIGGER SAVE-MAP SERVICE.");
+          RCLCPP_WARN_EXPRESSION(node_->get_logger(), global_verbosity >= Verbosity::INFO, "TRIGGER SAVE-MAP SERVICE.");
         }
         else
         {
-          ROS_WARN_COND(global_verbosity >= Verbosity::ERROR, "FAILED TO TRIGGER SAVE-MAP SERVICE.");
+          RCLCPP_WARN_EXPRESSION(node_->get_logger(), global_verbosity >= Verbosity::ERROR, "FAILED TO TRIGGER SAVE-MAP SERVICE.");
         }
       }
       v_max = v_homing_max_;
@@ -465,21 +478,21 @@ namespace explorer
 
     current_path_type_ = path_type;
 
-    std::vector<geometry_msgs::Pose> path_new = path;
+    std::vector<geometry_msgs::msg::Pose> path_new = path;
     if (path_type != ExecutionPathType::kManualPath)
     {
-      ROS_WARN("Path type not kManual");
+      RCLCPP_WARN(node_->get_logger(), "Path type not kManual");
       // Only modify for path derived from auto mode.
       // Extend the path to current position if necessary to achieve better transition.
       if (reconnect_path_)
       {
         if (reconnectPath(path, path_new))
         {
-          ROS_INFO_COND(global_verbosity >= Verbosity::DEBUG, "Reconnect done");
+          RCLCPP_INFO_EXPRESSION(node_->get_logger(), global_verbosity >= Verbosity::DEBUG, "Reconnect done");
         }
         else
         {
-          ROS_WARN_COND(global_verbosity >= Verbosity::WARN, "Unsafe to execute this path since it is too far from the current position");
+          RCLCPP_WARN_EXPRESSION(node_->get_logger(), global_verbosity >= Verbosity::WARN, "Unsafe to execute this path since it is too far from the current position");
           modified_path.push_back(current_pose_);
           return false;
         }
@@ -501,30 +514,30 @@ namespace explorer
     {
       linearlyInterpolateYaw(path_new);
     }
-    
+
 
     // Return final path.
     modified_path = path_new;
     // Store this path for the next iteration.
-    
+
     // Execute the path.
     // No need to interpolate the path in case of MPC.
     n_seq_++;
-    std::vector<geometry_msgs::Pose> path_intp;
-    
+    std::vector<geometry_msgs::msg::Pose> path_intp;
+
     if(interpolate_traj_)
       interpolatePath(path_new, path_intp);
     else
       path_intp = path_new;
-    
-    double time_passed = ros::Time::now().toSec() - mission_start_time_;
-    ROS_WARN("Mission start time: %f, t now: %f", mission_start_time_, ros::Time::now().toSec());
+
+    double time_passed = node_->now().seconds() - mission_start_time_;
+    RCLCPP_WARN(node_->get_logger(), "Mission start time: %f, t now: %f", mission_start_time_, node_->now().seconds());
     if(time_passed >= z_off_t_start_)
     {
       double t_ratio = (time_passed - z_off_t_start_) / (max_mission_time_ - z_off_t_start_);
       if(t_ratio > 1.0) t_ratio = 1.0;
       double z_offset = z_offset_a_ + z_offset_b_ * t_ratio;
-      ROS_WARN("[PCI]: z offset: %f", z_offset);
+      RCLCPP_WARN(node_->get_logger(), "[PCI]: z offset: %f", z_offset);
       for (int i = 1; i < path_intp.size(); i++)
       {
         path_intp[i].position.z += z_offset;
@@ -532,9 +545,8 @@ namespace explorer
     }
 
     executing_path_ = path_intp;
-    
-    samples_array_.header.seq = n_seq_;
-    samples_array_.header.stamp = ros::Time::now();
+
+    samples_array_.header.stamp = node_->now();
     samples_array_.header.frame_id = world_frame_id_;
     samples_array_.points.clear();
     output_path_.header = samples_array_.header;
@@ -544,10 +556,10 @@ namespace explorer
     double sum_time_from_start = 0;
     Eigen::Vector3d prev_vel = current_vel_;
     double current_speed = 0.0;
-    
+
     for (int i = 0; i < path_intp.size(); i++)
     {
-      double yaw = tf::getYaw(path_intp[i].orientation);
+      double yaw = tf2::getYaw(path_intp[i].orientation);
       Eigen::Vector3d p(path_intp[i].position.x,
                         path_intp[i].position.y,
                         path_intp[i].position.z);
@@ -599,7 +611,7 @@ namespace explorer
               vel = aloc_speed * (p_2 - p_0).normalized();
             }
           }
-          geometry_msgs::Twist twist;
+          geometry_msgs::msg::Twist twist;
           twist.linear.x = vel.x();
           twist.linear.y = vel.y();
           twist.linear.z = vel.z();
@@ -613,7 +625,7 @@ namespace explorer
                             path_intp[i - 1].position.z);
         Eigen::Vector3d seg = p - p0;
         double seg_len = seg.norm();
-        double yaw0 = tf::getYaw(path_intp[i - 1].orientation);
+        double yaw0 = tf2::getYaw(path_intp[i - 1].orientation);
         double dyaw = yaw - yaw0;
         if (dyaw > M_PI)
           dyaw -= 2 * M_PI;
@@ -630,14 +642,14 @@ namespace explorer
         }
         else
         {
-          if(seg_len <= 0.0) 
+          if(seg_len <= 0.0)
           {
             trans_time = 0.0;
           }
           else
           {
             end_speed = std::sqrt(current_proj_speed*current_proj_speed + 2 * a_max_ * seg_len);
-            if(end_speed > v_max_) 
+            if(end_speed > v_max_)
             {
               end_speed = v_max_;
               double ta = (end_speed - current_proj_speed) / a_max_;
@@ -651,7 +663,7 @@ namespace explorer
             }
           }
         }
-        
+
         double rot_time = std::abs(dyaw) / yaw_rate_max_;
         double delta_time = std::max(trans_time, rot_time);
         sum_time_from_start +=
@@ -668,22 +680,22 @@ namespace explorer
       }
 
       trajectory_point_msg_.time_from_start =
-          ros::Duration(sum_time_from_start);
+          rclcpp::Duration::from_seconds(sum_time_from_start);
       samples_array_.points.push_back(trajectory_point_msg_);
 
-      geometry_msgs::PoseStamped tmp;
+      geometry_msgs::msg::PoseStamped tmp;
       tmp.header = samples_array_.header;
       tmp.pose = path_intp[i];
       output_path_.poses.push_back(tmp);
     }
     absolute_time_from_start_ = sum_time_from_start;
-    trajectory_vis_pub_.publish(generateTrajectoryMarkerArray(samples_array_));
-    trajectory_pub_.publish(samples_array_);
-    path_pub_.publish(output_path_);
+    trajectory_vis_pub_->publish(*generateTrajectoryMarkerArray(samples_array_));
+    trajectory_pub_->publish(samples_array_);
+    path_pub_->publish(output_path_);
 
-    std_msgs::Bool is_homing_msg; 
+    std_msgs::msg::Bool is_homing_msg;
     is_homing_msg.data = is_homing_;
-    is_homing_pub_.publish(is_homing_msg);
+    is_homing_pub_->publish(is_homing_msg);
     pci_status_ = PCIStatus::kRunning;
 
     path_waypoint_ind_ = 0;
@@ -691,7 +703,7 @@ namespace explorer
   }
 
 
-  void PCIGeneral::executionTimerCallback(const ros::TimerEvent &event)
+  void PCIGeneral::executionTimerCallback()
   {
     if (force_stop_)
     {
@@ -714,7 +726,7 @@ namespace explorer
       double wp_yaw = euler_custom.z();
       double wp_pitch = euler_custom.y();
 
-      double current_yaw = tf::getYaw(current_pose_.orientation);
+      double current_yaw = tf2::getYaw(current_pose_.orientation);
       truncateYaw(current_yaw);
 
       Eigen::Vector3d current_pos(current_pose_.position.x, current_pose_.position.y, current_pose_.position.z);
@@ -755,7 +767,7 @@ namespace explorer
       }
 
       double wp_dist = calculateDistance(current_pose_, executing_path_[path_waypoint_ind_]);
-      
+
       double delta_yaw = std::abs(wp_yaw - current_yaw);
       truncateYaw(delta_yaw);
 
@@ -768,72 +780,72 @@ namespace explorer
         if (path_waypoint_ind_ >= executing_path_.size())
         {
           pci_status_ = PCIStatus::kReady;
-          ROS_WARN_COND(global_verbosity >= Verbosity::PLANNER_STATUS, "PCI: Ready to trigger the planner.");
+          RCLCPP_WARN_EXPRESSION(node_->get_logger(), global_verbosity >= Verbosity::PLANNER_STATUS, "PCI: Ready to trigger the planner.");
         }
       }
       if (pci_status_ == PCIStatus::kRunning)
       {
-        geometry_msgs::PoseStamped ps;
+        geometry_msgs::msg::PoseStamped ps;
         ps.pose = executing_path_[path_waypoint_ind_];
         StateVec s;
         convert(ps.pose, s);
         s(4) = 0;
         convert(s, ps.pose);
         ps.header.frame_id = "world";
-        carrot_pose_pub_.publish(ps);
-        geometry_msgs::PointStamped pts;
+        carrot_pose_pub_->publish(ps);
+        geometry_msgs::msg::PointStamped pts;
         pts.point = ps.pose.position;
         pts.header.frame_id = "map";
-        carrot_point_pub_.publish(pts);
+        carrot_point_pub_->publish(pts);
         // Publish ps as a path
-        nav_msgs::Path path;
+        nav_msgs::msg::Path path;
         path.header.frame_id = "world";
-        path.header.stamp = ros::Time::now();
+        path.header.stamp = node_->now();
         path.poses.push_back(ps);
         if(pub_singple_wp_)
-          path_pub_.publish(path);
+          path_pub_->publish(path);
         double pitch_cmd = euler_custom.y();
-        std_msgs::Float64 pitch_msg;
+        std_msgs::msg::Float64 pitch_msg;
         pitch_msg.data = pitch_cmd;
-        act_cam_angle_pub_.publish(pitch_msg);
+        act_cam_angle_pub_->publish(pitch_msg);
       }
 
       // if (pci_status_ == PCIStatus::kRunning)
       // {
-      //   geometry_msgs::PoseStamped ps;
+      //   geometry_msgs::msg::PoseStamped ps;
       //   ps.pose = executing_path_[path_waypoint_ind_];
       //   StateVec s;
       //   convert(ps.pose, s);
       //   s(4) = 0;
       //   convert(s, ps.pose);
       //   ps.header.frame_id = "world";
-      //   carrot_pose_pub_.publish(ps);
-      //   geometry_msgs::PointStamped pts;
+      //   carrot_pose_pub_->publish(ps);
+      //   geometry_msgs::msg::PointStamped pts;
       //   pts.point = ps.pose.position;
       //   pts.header.frame_id = "map";
-      //   carrot_point_pub_.publish(pts);
+      //   carrot_point_pub_->publish(pts);
       //   // Publish ps as a path
-      //   nav_msgs::Path path;
+      //   nav_msgs::msg::Path path;
       //   path.header.frame_id = "world";
-      //   path.header.stamp = ros::Time::now();
+      //   path.header.stamp = node_->now();
       //   path.poses.push_back(ps);
       //   if(pub_singple_wp_)
-      //     path_pub_.publish(path);
+      //     path_pub_->publish(path);
       //   double pitch_cmd = euler_custom.y();
-      //   std_msgs::Float64 pitch_msg;
+      //   std_msgs::msg::Float64 pitch_msg;
       //   pitch_msg.data = pitch_cmd;
-      //   act_cam_angle_pub_.publish(pitch_msg);
+      //   act_cam_angle_pub_->publish(pitch_msg);
       // }
     }
   }
 
-  void PCIGeneral::camPitchCallback(const sensor_msgs::JointState &state)
+  void PCIGeneral::camPitchCallback(const sensor_msgs::msg::JointState &state)
   {
     current_cam_pitch_ = state.position[0];
   }
 
   double PCIGeneral::getEndPointDistanceAlongPath(
-      const std::vector<geometry_msgs::Pose> &path)
+      const std::vector<geometry_msgs::msg::Pose> &path)
   {
     std::vector<double> dists;
     for (int i = path_waypoint_ind_; i < path.size(); ++i)
@@ -854,8 +866,8 @@ namespace explorer
     return total_dist;
   }
 
-  double PCIGeneral::calculateDistance(const geometry_msgs::Pose &p1,
-                                        const geometry_msgs::Pose &p2)
+  double PCIGeneral::calculateDistance(const geometry_msgs::msg::Pose &p1,
+                                        const geometry_msgs::msg::Pose &p2)
   {
     Eigen::Vector3d v1(p1.position.x, p1.position.y, p1.position.z);
     Eigen::Vector3d v2(p2.position.x, p2.position.y, p2.position.z);
@@ -872,8 +884,8 @@ namespace explorer
     return delta;
   }
 
-  void PCIGeneral::interpolatePath(const std::vector<geometry_msgs::Pose> &path,
-                                    std::vector<geometry_msgs::Pose> &path_res)
+  void PCIGeneral::interpolatePath(const std::vector<geometry_msgs::msg::Pose> &path,
+                                    std::vector<geometry_msgs::msg::Pose> &path_res)
   {
     path_res.clear();
     if (path.size() == 0)
@@ -887,8 +899,8 @@ namespace explorer
       Eigen::Vector3d start(path[i].position.x, path[i].position.y, path[i].position.z);
       Eigen::Vector3d end(path[i + 1].position.x, path[i + 1].position.y, path[i + 1].position.z);
       Eigen::Vector3d distance = end - start;
-      double yaw_start = tf::getYaw(path[i].orientation);
-      double yaw_end = tf::getYaw(path[i + 1].orientation);
+      double yaw_start = tf2::getYaw(path[i].orientation);
+      double yaw_end = tf2::getYaw(path[i + 1].orientation);
       double yaw_direction = yaw_end - yaw_start;
       if (yaw_direction > M_PI)
       {
@@ -908,19 +920,20 @@ namespace explorer
       {
         for (double it = 0.0; it <= 1.0; it += disc)
         {
-          tf::Vector3 origin((1.0 - it) * start[0] + it * end[0],
-                             (1.0 - it) * start[1] + it * end[1],
-                             (1.0 - it) * start[2] + it * end[2]);
           double yaw = yaw_start + yaw_direction * it;
           if (yaw > M_PI)
             yaw -= 2.0 * M_PI;
           if (yaw < -M_PI)
             yaw += 2.0 * M_PI;
-          tf::Quaternion quat;
-          quat.setEuler(0.0, 0.0, yaw);
-          tf::Pose poseTF(quat, origin);
-          geometry_msgs::Pose pose;
-          tf::poseTFToMsg(poseTF, pose);
+          // Bullet's setEuler(yaw, pitch, roll) puts its third argument on Z,
+          // so setEuler(0, 0, yaw) is a pure yaw rotation, i.e. setRPY(0, 0, yaw).
+          tf2::Quaternion quat;
+          quat.setRPY(0.0, 0.0, yaw);
+          geometry_msgs::msg::Pose pose;
+          pose.position.x = (1.0 - it) * start[0] + it * end[0];
+          pose.position.y = (1.0 - it) * start[1] + it * end[1];
+          pose.position.z = (1.0 - it) * start[2] + it * end[2];
+          pose.orientation = tf2::toMsg(quat);
           path_res.push_back(pose);
         }
       }
@@ -929,8 +942,8 @@ namespace explorer
     path_res.push_back(path.back());
   }
 
-  void PCIGeneral::interpolatePath(const std::vector<geometry_msgs::Pose> &path,
-                                    std::vector<geometry_msgs::Pose> &path_res, double v_max,
+  void PCIGeneral::interpolatePath(const std::vector<geometry_msgs::msg::Pose> &path,
+                                    std::vector<geometry_msgs::msg::Pose> &path_res, double v_max,
                                     double yaw_rate_max)
   {
     for (int i = 0; i < (path.size() - 1); ++i)
@@ -939,8 +952,8 @@ namespace explorer
       Eigen::Vector3d start(path[i].position.x, path[i].position.y, path[i].position.z);
       Eigen::Vector3d end(path[i + 1].position.x, path[i + 1].position.y, path[i + 1].position.z);
       Eigen::Vector3d distance = end - start;
-      double yaw_start = tf::getYaw(path[i].orientation);
-      double yaw_end = tf::getYaw(path[i + 1].orientation);
+      double yaw_start = tf2::getYaw(path[i].orientation);
+      double yaw_end = tf2::getYaw(path[i + 1].orientation);
       double yaw_direction = yaw_end - yaw_start;
       if (yaw_direction > M_PI)
       {
@@ -953,25 +966,24 @@ namespace explorer
       double disc = std::min(dt_ * v_max / distance.norm(), dt_ * yaw_rate_max / abs(yaw_direction));
       for (double it = 0.0; it <= 1.0; it += disc)
       {
-        tf::Vector3 origin((1.0 - it) * start[0] + it * end[0],
-                           (1.0 - it) * start[1] + it * end[1],
-                           (1.0 - it) * start[2] + it * end[2]);
         double yaw = yaw_start + yaw_direction * it;
         if (yaw > M_PI)
           yaw -= 2.0 * M_PI;
         if (yaw < -M_PI)
           yaw += 2.0 * M_PI;
-        tf::Quaternion quat;
-        quat.setEuler(0.0, 0.0, yaw);
-        tf::Pose poseTF(quat, origin);
-        geometry_msgs::Pose pose;
-        tf::poseTFToMsg(poseTF, pose);
+        tf2::Quaternion quat;
+        quat.setRPY(0.0, 0.0, yaw);
+        geometry_msgs::msg::Pose pose;
+        pose.position.x = (1.0 - it) * start[0] + it * end[0];
+        pose.position.y = (1.0 - it) * start[1] + it * end[1];
+        pose.position.z = (1.0 - it) * start[2] + it * end[2];
+        pose.orientation = tf2::toMsg(quat);
         path_res.push_back(pose);
       }
     }
   }
 
-  void PCIGeneral::allocateYawAlongFistSegment(std::vector<geometry_msgs::Pose> &path) const
+  void PCIGeneral::allocateYawAlongFistSegment(std::vector<geometry_msgs::msg::Pose> &path) const
   {
     // Return if only one vertex or less.
     if (path.size() <= 1)
@@ -988,8 +1000,8 @@ namespace explorer
       { // TODO: Make parameter for this value (control how big a micro-segment is)
         double yaw_first = std::atan2(path[i].position.y - path[0].position.y,
                                       path[i].position.x - path[0].position.x);
-        tf::Quaternion quat;
-        quat.setEuler(0.0, 0.0, yaw_first);
+        tf2::Quaternion quat;
+        quat.setRPY(0.0, 0.0, yaw_first);
         for (--i; i >= 0; --i)
         {
           path[i].orientation.x = quat.x();
@@ -1002,14 +1014,14 @@ namespace explorer
     }
   }
 
-  void PCIGeneral::allocateYawAlongPath(std::vector<geometry_msgs::Pose> &path) const
+  void PCIGeneral::allocateYawAlongPath(std::vector<geometry_msgs::msg::Pose> &path) const
   {
     // Return if only one vertex or less.
     if (path.size() <= 1)
       return;
     // Assign new heading along each segment except the first one.
-    // double yaw_prev = tf::getYaw(path[0].orientation);
-    double yaw_prev = tf::getYaw(current_pose_.orientation);
+    // double yaw_prev = tf2::getYaw(path[0].orientation);
+    double yaw_prev = tf2::getYaw(current_pose_.orientation);
     Eigen::Vector3d prev_vel = current_vel_;
     path[0].orientation = current_pose_.orientation;
     double current_speed = 0.0;
@@ -1019,7 +1031,7 @@ namespace explorer
       dir_vec << path[i].position.x - path[i - 1].position.x,
           path[i].position.y - path[i - 1].position.y,
           path[i].position.z - path[i - 1].position.z;
-      double yaw_now = tf::getYaw(path[i].orientation);
+      double yaw_now = tf2::getYaw(path[i].orientation);
 
       double dyaw = yaw_now - yaw_prev;
       if (dyaw < -M_PI)
@@ -1073,7 +1085,6 @@ namespace explorer
           yaw_now += 2 * M_PI;
         else if (yaw_now > M_PI)
           yaw_now -= 2 * M_PI;
-        tf::Quaternion quat;
         Eigen::Quaterniond q;
         q.x() = path[i].orientation.x;
         q.y() = path[i].orientation.y;
@@ -1097,8 +1108,8 @@ namespace explorer
     }
   }
 
-  bool PCIGeneral::reconnectPath(const std::vector<geometry_msgs::Pose> &path,
-                                  std::vector<geometry_msgs::Pose> &path_new)
+  bool PCIGeneral::reconnectPath(const std::vector<geometry_msgs::msg::Pose> &path,
+                                  std::vector<geometry_msgs::msg::Pose> &path_new)
   {
     path_new = path;
 
@@ -1114,7 +1125,7 @@ namespace explorer
     double d_ext_seg = ext_seg.norm();
     if (d_ext_seg <= kLimLow)
     {
-      ROS_WARN("Reconnect path: current pose is close to the path.");
+      RCLCPP_WARN(node_->get_logger(), "Reconnect path: current pose is close to the path.");
       // no change needed.
       return true;
     }
@@ -1124,7 +1135,7 @@ namespace explorer
     }
     else if (planAhead() && concatenate_path_enable_ && (executing_path_.size() >= 1))
     {
-      ROS_WARN("Reconnect path: concatenating previous path to new path.");
+      RCLCPP_WARN(node_->get_logger(), "Reconnect path: concatenating previous path to new path.");
       // Set path is too far away from current position,
       // but if we want and assume that planner is in auto mode.
       // Extend previous path to this path for safety purpose.
@@ -1134,7 +1145,7 @@ namespace explorer
       const double kPointToSegmentDistThreshold = 0.20; // deviation from the path due to tracking error in the controller.
       if (diffPos(executing_path_.back(), path.front()) <= kDiffEps)
       {
-        ROS_WARN_COND(global_verbosity >= Verbosity::DEBUG, "Trying to connect prev path and current path.");
+        RCLCPP_WARN_EXPRESSION(node_->get_logger(), global_verbosity >= Verbosity::DEBUG, "Trying to connect prev path and current path.");
         // Check if current pos belongs to any segment.
         int exe_path_size = executing_path_.size();
         for (int ind = exe_path_size - 1; ind > 0; --ind)
@@ -1160,7 +1171,7 @@ namespace explorer
                 (v_dot_prod < v1.squaredNorm()) &&
                 (v_cross_prod.squaredNorm() / v1.norm() < kPointToSegmentDistThreshold))
             {
-              ROS_WARN_COND(global_verbosity >= Verbosity::DEBUG, "Belong to this segment");
+              RCLCPP_WARN_EXPRESSION(node_->get_logger(), global_verbosity >= Verbosity::DEBUG, "Belong to this segment");
               path_new.insert(path_new.begin(), current_pose_);
               reconnect_ok = true;
               break;
@@ -1181,13 +1192,11 @@ namespace explorer
     }
   }
 
-  bool PCIGeneral::loadParams(const std::string ns)
+  bool PCIGeneral::loadParams()
   {
-    std::string param_name;
     std::string parse_str;
 
-    param_name = ns + "/run_mode";
-    ros::param::get(param_name, parse_str);
+    getParamOpt(node_, "run_mode", parse_str);
     if (!parse_str.compare("kReal"))
       run_mode_ = RunModeType::kReal;
     else if (!parse_str.compare("kSim"))
@@ -1195,255 +1204,227 @@ namespace explorer
     else
     {
       run_mode_ = RunModeType::kSim;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No run mode setting, set it to kSim.");
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No run mode setting, set it to kSim.");
     }
 
-    param_name = ns + "/init_motion_enable";
-    if (!ros::param::get(param_name, init_motion_enable_))
+    if (!getParamOpt(node_, "init_motion_enable", init_motion_enable_))
     {
       init_motion_enable_ = true;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No motion initialization setting, set it to True.");
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No motion initialization setting, set it to True.");
     }
 
-    param_name = ns + "/planner_trigger_lead_time";
-    if (!ros::param::get(param_name, planner_trigger_lead_time_) || (planner_trigger_lead_time_ <= 0.0))
+    if (!getParamOpt(node_, "planner_trigger_lead_time", planner_trigger_lead_time_) || (planner_trigger_lead_time_ <= 0.0))
     {
       planner_trigger_lead_time_ = 0.0;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No planner_trigger_lead_time setting, set it to 0.0 (s).");
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No planner_trigger_lead_time setting, set it to 0.0 (s).");
     }
     else
     {
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "planner_trigger_lead_time_: %f", planner_trigger_lead_time_);
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "planner_trigger_lead_time_: %f", planner_trigger_lead_time_);
     }
 
-    param_name = ns + "/world_frame_id";
-    if (!ros::param::get(param_name, world_frame_id_))
+    if (!getParamOpt(node_, "world_frame_id", world_frame_id_))
     {
       world_frame_id_ = "world";
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No world_frame_id setting, set it to: %s.", world_frame_id_.c_str());
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No world_frame_id setting, set it to: %s.", world_frame_id_.c_str());
     }
 
-    param_name = ns + "/smooth_heading_enable";
-    if (!ros::param::get(param_name, smooth_heading_enable_))
+    if (!getParamOpt(node_, "smooth_heading_enable", smooth_heading_enable_))
     {
       smooth_heading_enable_ = true;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No smooth_heading_enable_ setting, set it to: True.");
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No smooth_heading_enable_ setting, set it to: True.");
     }
 
-    param_name = ns + "/init_motion/z_takeoff";
-    if (!ros::param::get(param_name, init_z_takeoff_))
+    if (!getParamOpt(node_, "init_motion.z_takeoff", init_z_takeoff_))
     {
       init_z_takeoff_ = 0.0;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No init_motion/z_takeoff setting, set it to 0.0 (s).");
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No init_motion/z_takeoff setting, set it to 0.0 (s).");
     }
-    param_name = ns + "/init_motion/z_drop";
-    if (!ros::param::get(param_name, init_z_drop_))
+    if (!getParamOpt(node_, "init_motion.z_drop", init_z_drop_))
     {
       init_z_drop_ = 0.0;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No init_motion/z_drop setting, set it to 0.0 (s).");
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No init_motion/z_drop setting, set it to 0.0 (s).");
     }
-    param_name = ns + "/init_motion/x_forward";
-    if (!ros::param::get(param_name, init_x_forward_))
+    if (!getParamOpt(node_, "init_motion.x_forward", init_x_forward_))
     {
       init_x_forward_ = 0.0;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No init_motion/x_forward setting, set it to 0.0 (s).");
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No init_motion/x_forward setting, set it to 0.0 (s).");
     }
 
-    param_name = ns + "/save_map_service";
-    if (!ros::param::get(param_name, save_map_service_))
+    if (!getParamOpt(node_, "save_map_service", save_map_service_))
     {
       save_map_service_ = "";
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No save_map_service setting, set it to empty");
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No save_map_service setting, set it to empty");
     }
 
-    param_name = ns + "/RobotDynamics/v_max";
-    if (!ros::param::get(param_name, v_max_))
+    if (!getParamOpt(node_, "RobotDynamics.v_max", v_max_))
     {
       v_max_ = 0.2;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No v_max setting, set it to 0.2 (m/s).");
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No v_max setting, set it to 0.2 (m/s).");
     }
 
-    param_name = ns + "/RobotDynamics/v_init_max";
-    if (!ros::param::get(param_name, v_init_max_))
+    if (!getParamOpt(node_, "RobotDynamics.v_init_max", v_init_max_))
     {
       v_init_max_ = 0.2;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No v_max setting, set it to 0.2 (m/s).");
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No v_max setting, set it to 0.2 (m/s).");
     }
 
-    param_name = ns + "/RobotDynamics/v_homing_max";
-    if (!ros::param::get(param_name, v_homing_max_))
+    if (!getParamOpt(node_, "RobotDynamics.v_homing_max", v_homing_max_))
     {
       v_homing_max_ = v_max_;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No v_max_homing setting, set it to %f (m/s).", v_homing_max_);
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No v_max_homing setting, set it to %f (m/s).", v_homing_max_);
     }
 
-    param_name = ns + "/RobotDynamics/v_narrow_env_max";
-    if (!ros::param::get(param_name, v_narrow_env_max_))
+    if (!getParamOpt(node_, "RobotDynamics.v_narrow_env_max", v_narrow_env_max_))
     {
       v_narrow_env_max_ = v_max_;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No v_narrow_env_max setting, set it to %f (m/s).", v_narrow_env_max_);
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No v_narrow_env_max setting, set it to %f (m/s).", v_narrow_env_max_);
     }
 
-    param_name = ns + "/RobotDynamics/yaw_rate_max";
-    if (!ros::param::get(param_name, yaw_rate_max_))
+    if (!getParamOpt(node_, "RobotDynamics.yaw_rate_max", yaw_rate_max_))
     {
       yaw_rate_max_ = M_PI / 8.0;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No yaw_rate_max setting, set it to PI/8 (rad/s)");
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No yaw_rate_max setting, set it to PI/8 (rad/s)");
     }
 
-    param_name = ns + "/RobotDynamics/dt";
-    if (!ros::param::get(param_name, dt_))
+    if (!getParamOpt(node_, "RobotDynamics.dt", dt_))
     {
       dt_ = 0.1;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No dt setting, set it to 0.1 (s).");
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No dt setting, set it to 0.1 (s).");
     }
 
-    param_name = ns + "/RobotDynamics/a_max";
-    if (!ros::param::get(param_name, a_max_))
+    if (!getParamOpt(node_, "RobotDynamics.a_max", a_max_))
     {
       a_max_ = 1.0;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No a_max setting, setting it to %f (rad).", a_max_);
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No a_max setting, setting it to %f (rad).", a_max_);
     }
 
-    param_name = ns + "/path_end_dist_thr";
-    if (!ros::param::get(param_name, path_end_dist_thr_))
+    if (!getParamOpt(node_, "path_end_dist_thr", path_end_dist_thr_))
     {
       path_end_dist_thr_ = 0.5;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No path_end_dist_thr setting, setting it to %f (m).", path_end_dist_thr_);
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No path_end_dist_thr setting, setting it to %f (m).", path_end_dist_thr_);
     }
 
-    param_name = ns + "/path_end_yaw_thr";
-    if (!ros::param::get(param_name, path_end_yaw_thr_))
+    if (!getParamOpt(node_, "path_end_yaw_thr", path_end_yaw_thr_))
     {
       path_end_yaw_thr_ = 0.5;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No path_end_yaw_thr setting, setting it to %f (rad).", path_end_yaw_thr_);
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No path_end_yaw_thr setting, setting it to %f (rad).", path_end_yaw_thr_);
     }
 
-    param_name = ns + "/path_end_dist_scale";
-    if (!ros::param::get(param_name, path_end_dist_scale_))
+    if (!getParamOpt(node_, "path_end_dist_scale", path_end_dist_scale_))
     {
       path_end_dist_scale_ = 1.0;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No path_end_dist_scale setting, setting it to %f.", path_end_dist_scale_);
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No path_end_dist_scale setting, setting it to %f.", path_end_dist_scale_);
     }
 
-    param_name = ns + "/path_progression_dist_thr";
-    if (!ros::param::get(param_name, path_progression_dist_thr_))
+    if (!getParamOpt(node_, "path_progression_dist_thr", path_progression_dist_thr_))
     {
       path_progression_dist_thr_ = 0.5;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No path_progression_dist_thr setting, setting it to %f (m).", path_progression_dist_thr_);
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No path_progression_dist_thr setting, setting it to %f (m).", path_progression_dist_thr_);
     }
 
-    param_name = ns + "/path_progression_yaw_thr";
-    if (!ros::param::get(param_name, path_progression_yaw_thr_))
+    if (!getParamOpt(node_, "path_progression_yaw_thr", path_progression_yaw_thr_))
     {
       path_progression_yaw_thr_ = 0.5;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No path_progression_yaw_thr setting, setting it to %f (rad).", path_progression_yaw_thr_);
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No path_progression_yaw_thr setting, setting it to %f (rad).", path_progression_yaw_thr_);
     }
 
-    param_name = ns + "/path_progression_yaw_thr_min";
-    if (!ros::param::get(param_name, path_progression_yaw_thr_min_))
+    if (!getParamOpt(node_, "path_progression_yaw_thr_min", path_progression_yaw_thr_min_))
     {
       path_progression_yaw_thr_min_ = path_progression_yaw_thr_;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No path_progression_yaw_thr_min setting, setting it to %f (rad).", path_progression_yaw_thr_min_);
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No path_progression_yaw_thr_min setting, setting it to %f (rad).", path_progression_yaw_thr_min_);
     }
 
-    param_name = ns + "/path_progression_pitch_thr";
-    if (!ros::param::get(param_name, path_progression_pitch_thr_))
+    if (!getParamOpt(node_, "path_progression_pitch_thr", path_progression_pitch_thr_))
     {
       path_progression_pitch_thr_ = 0.1;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No path_progression_pitch_thr setting, setting it to %f (rad).", path_progression_pitch_thr_);
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No path_progression_pitch_thr setting, setting it to %f (rad).", path_progression_pitch_thr_);
     }
 
-    param_name = ns + "/trajectory_lead_time";
-    if (!ros::param::get(param_name, trajectory_lead_time_))
+    if (!getParamOpt(node_, "trajectory_lead_time", trajectory_lead_time_))
     {
       trajectory_lead_time_ = 0.0;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No trajectory_lead_time setting, setting it to %f (rad).", trajectory_lead_time_);
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No trajectory_lead_time setting, setting it to %f (rad).", trajectory_lead_time_);
     }
 
-    param_name = ns + "/smooth_homing_enable";
-    if (!ros::param::get(param_name, smooth_homing_enable_))
+    if (!getParamOpt(node_, "smooth_homing_enable", smooth_homing_enable_))
     {
       smooth_homing_enable_ = smooth_heading_enable_;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No smooth_homing_enable setting, setting it to %f (rad).", smooth_homing_enable_);
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No smooth_homing_enable setting, setting it to %f (rad).", smooth_homing_enable_);
     }
 
-    param_name = ns + "/z_offset_a";
-    if (!ros::param::get(param_name, z_offset_a_))
+    if (!getParamOpt(node_, "z_offset_a", z_offset_a_))
     {
       z_offset_a_ = 0.0;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No z_offset_a setting, setting it to %f (rad).", z_offset_a_);
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No z_offset_a setting, setting it to %f (rad).", z_offset_a_);
     }
 
-    param_name = ns + "/z_offset_b";
-    if (!ros::param::get(param_name, z_offset_b_))
+    if (!getParamOpt(node_, "z_offset_b", z_offset_b_))
     {
       z_offset_b_ = 0.0;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No z_offset_b setting, setting it to %f (rad).", z_offset_b_);
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No z_offset_b setting, setting it to %f (rad).", z_offset_b_);
     }
 
-    param_name = ns + "/max_mission_time";
-    if (!ros::param::get(param_name, max_mission_time_))
+    if (!getParamOpt(node_, "max_mission_time", max_mission_time_))
     {
       max_mission_time_ = 360.0;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No max_mission_time setting, setting it to %f (rad).", max_mission_time_);
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No max_mission_time setting, setting it to %f (rad).", max_mission_time_);
     }
 
-    param_name = ns + "/z_off_t_start";
-    if (!ros::param::get(param_name, z_off_t_start_))
+    if (!getParamOpt(node_, "z_off_t_start", z_off_t_start_))
     {
       z_off_t_start_ = 0.0;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No z_off_t_start setting, setting it to %f (rad).", z_off_t_start_);
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No z_off_t_start setting, setting it to %f (rad).", z_off_t_start_);
     }
 
-    param_name = ns + "/interpolate_traj";
-    if (!ros::param::get(param_name, interpolate_traj_))
+    if (!getParamOpt(node_, "interpolate_traj", interpolate_traj_))
     {
       interpolate_traj_ = true;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No interpolate_traj setting, setting it to %f (rad).", interpolate_traj_);
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No interpolate_traj setting, setting it to %f (rad).", interpolate_traj_);
     }
 
-    param_name = ns + "/use_time_from_start";
-    if (!ros::param::get(param_name, use_time_from_start_))
+    if (!getParamOpt(node_, "use_time_from_start", use_time_from_start_))
     {
       use_time_from_start_ = true;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No use_time_from_start setting, setting it to %f (rad).", use_time_from_start_);
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No use_time_from_start setting, setting it to %f (rad).", use_time_from_start_);
     }
 
-    param_name = ns + "/path_progression_dist_thr_min";
-    if (!ros::param::get(param_name, path_progression_dist_thr_min_))
+    if (!getParamOpt(node_, "path_progression_dist_thr_min", path_progression_dist_thr_min_))
     {
       path_progression_dist_thr_min_ = path_end_dist_thr_;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No path_progression_dist_thr_min setting, setting it to %f (rad).", path_progression_dist_thr_min_);
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No path_progression_dist_thr_min setting, setting it to %f (rad).", path_progression_dist_thr_min_);
     }
 
-    param_name = ns + "/reconnect_path";
-    if (!ros::param::get(param_name, reconnect_path_))
+    if (!getParamOpt(node_, "reconnect_path", reconnect_path_))
     {
       reconnect_path_ = true;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No reconnect_path setting, setting it to %f (rad).", reconnect_path_);
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No reconnect_path setting, setting it to %f (rad).", reconnect_path_);
     }
 
-    param_name = ns + "/set_first_wp_speed";
-    if (!ros::param::get(param_name, set_first_wp_speed_))
+    if (!getParamOpt(node_, "set_first_wp_speed", set_first_wp_speed_))
     {
       set_first_wp_speed_ = false;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No set_first_wp_speed setting, setting it to %f (rad).", set_first_wp_speed_);
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No set_first_wp_speed setting, setting it to %f (rad).", set_first_wp_speed_);
     }
 
-    param_name = ns + "/pub_singple_wp";
-    if (!ros::param::get(param_name, pub_singple_wp_))
+    if (!getParamOpt(node_, "pub_singple_wp", pub_singple_wp_))
     {
       pub_singple_wp_ = false;
-      ROS_WARN_COND(param_verbosity >= Verbosity::WARN, "No pub_singple_wp setting, setting it to %f (rad).", pub_singple_wp_);
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), param_verbosity >= Verbosity::WARN, "No pub_singple_wp setting, setting it to %f (rad).", pub_singple_wp_);
     }
 
     absolute_time_from_start_ = trajectory_lead_time_;
 
+    if (!save_map_service_.empty())
+    {
+      save_map_client_ = node_->create_client<std_srvs::srv::Trigger>(
+          save_map_service_, rclcpp::ServicesQoS(), client_cb_group_);
+    }
+
     return true;
   }
 
-  void PCIGeneral::setState(const geometry_msgs::Pose &pose)
+  void PCIGeneral::setState(const geometry_msgs::msg::Pose &pose)
   {
     current_pose_.position.x = pose.position.x;
     current_pose_.position.y = pose.position.y;
@@ -1454,7 +1435,7 @@ namespace explorer
     current_pose_.orientation.w = pose.orientation.w;
   }
 
-  void PCIGeneral::setCurrentVelocity(const geometry_msgs::Vector3 &vel)
+  void PCIGeneral::setCurrentVelocity(const geometry_msgs::msg::Vector3 &vel)
   {
     current_vel_.x() = vel.x;
     current_vel_.y() = vel.y;
@@ -1465,12 +1446,12 @@ namespace explorer
   {
     if ((v >= kVelMin) && (v <= kVelMax))
     {
-      ROS_WARN_COND(global_verbosity >= Verbosity::INFO, "Changed velocity from %f to %f (m/s)", v_max_, v);
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), global_verbosity >= Verbosity::INFO, "Changed velocity from %f to %f (m/s)", v_max_, v);
       v_max_ = v;
     }
     else if (v != 0)
     {
-      ROS_WARN_COND(global_verbosity >= Verbosity::WARN, "Setting velocity is out of allowed range [%f, %f]", kVelMin, kVelMax);
+      RCLCPP_WARN_EXPRESSION(node_->get_logger(), global_verbosity >= Verbosity::WARN, "Setting velocity is out of allowed range [%f, %f]", kVelMin, kVelMax);
     }
   }
 
