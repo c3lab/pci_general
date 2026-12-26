@@ -791,7 +791,10 @@ namespace explorer
         convert(ps.pose, s);
         s(4) = 0;
         convert(s, ps.pose);
-        ps.header.frame_id = "world";
+        // The configured frame, not "world": the carrot is a pose taken from
+        // executing_path_, which is in world_frame_id_. ROS 1 also hard-coded
+        // "world" here; with the default world_frame_id nothing changes.
+        ps.header.frame_id = world_frame_id_;
         carrot_pose_pub_->publish(ps);
         geometry_msgs::msg::PointStamped pts;
         pts.point = ps.pose.position;
@@ -799,7 +802,7 @@ namespace explorer
         carrot_point_pub_->publish(pts);
         // Publish ps as a path
         nav_msgs::msg::Path path;
-        path.header.frame_id = "world";
+        path.header.frame_id = world_frame_id_;
         path.header.stamp = node_->now();
         path.poses.push_back(ps);
         if(pub_singple_wp_)
